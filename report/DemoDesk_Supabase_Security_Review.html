@@ -1,0 +1,182 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>DemoDesk: Supabase security and production review</title>
+<style>
+@page { size: A4; margin: 18mm 18mm 18mm 18mm; }
+body { font-family: Arial, Helvetica, sans-serif; font-size: 10.5pt; color: #111; line-height: 1.45; }
+h1 { font-size: 16pt; margin: 0 0 1mm; }
+h2 { font-size: 12pt; margin: 7mm 0 2mm; }
+h3 { font-size: 10.5pt; margin: 5mm 0 1mm; }
+p { margin: 0 0 2.2mm; }
+.meta { font-size: 9.5pt; color: #444; margin-bottom: 3mm; }
+.note { font-size: 9pt; color: #444; border-top: 1px solid #bbb; border-bottom: 1px solid #bbb; padding: 1.5mm 0; margin: 3mm 0 4mm; }
+table { width: 100%; border-collapse: collapse; font-size: 9.2pt; margin: 1mm 0 3mm; }
+th, td { border-bottom: 1px solid #ccc; padding: 1.4mm 1.6mm; text-align: left; vertical-align: top; }
+th { border-bottom: 1.5px solid #333; font-weight: bold; }
+pre { font-family: Menlo, Consolas, monospace; font-size: 8.2pt; background: #f4f4f4; padding: 2mm 2.5mm; margin: 1mm 0 2.5mm; white-space: pre-wrap; break-inside: avoid; }
+code { font-family: Menlo, Consolas, monospace; font-size: 8.8pt; }
+ul, ol { margin: 0 0 2.5mm 5mm; padding: 0; }
+li { margin-bottom: 1mm; }
+.f { break-inside: avoid; }
+.small { font-size: 9pt; color: #444; }
+</style></head><body>
+
+<h1>DemoDesk: Supabase security and production review</h1>
+<div class="meta">Prepared by Kinshuk Mishra · 10 December 2026 · Version 1.0</div>
+<div class="note">This is a sample report. DemoDesk is a fictional app I built with ten problems planted in it, to show a complete review: tests, fixes and retest.
+The data is test data and the keys are fake. The schema, the tests and the fixes are in the public repo, and anyone can rerun them.</div>
+
+<h2>1. Summary</h2>
+<p>I reviewed the DemoDesk Supabase project: the database, its policies and grants, storage, one Edge Function, and the front-end Supabase setup. My short answer is: don't launch yet. Three problems need fixing before any real customer signs up.</p>
+<ol>
+<li>The <code>invoices</code> table has no Row Level Security. With only the anon key that ships in the browser, I listed every invoice in the database, for both organisations.</li>
+<li>The service role key is in the front-end build. That key skips RLS completely, so anyone who opens the browser's dev tools has full access to every table. Deleting it from the code is not enough; it has to be rotated.</li>
+<li>The <code>send-invoice</code> function will email any organisation's invoice to any address the caller gives it, and it doesn't check who the caller is.</li>
+</ol>
+<p>I found seven more, five High and two Medium, and fixed all ten in the same session. Then I reran every test. All nine security issues are now blocked, the normal user flows I checked still work, and the dashboard query I timed went from 1.5 seconds to 30 ms.</p>
+
+<h2>2. What I looked at, and how</h2>
+<p>I tested the database the same way the Supabase API calls it: switch to the <code>anon</code> or <code>authenticated</code> role and set the JWT claims, so RLS behaves exactly as it does for a real request. Every test ran inside a transaction that I rolled back. Test users:</p>
+<ul>
+<li>an anonymous visitor (anon key only)</li>
+<li>Alice, owner of Alpha Studio; Amir, an ordinary member of Alpha Studio</li>
+<li>Bea, owner of Beta Logistics</li>
+<li>Amir again, after editing his own <code>user_metadata</code>, which any user can do with <code>supabase.auth.updateUser()</code></li>
+</ul>
+<p>I also read the front-end env file and Supabase client, the Edge Function and <code>config.toml</code>, and timed a member's dashboard query against 302,000 tasks in 302 organisations.</p>
+
+<h2>3. Findings at a glance</h2>
+<table>
+<tr><th>#</th><th>Finding</th><th>Rating</th><th>Why I rated it this way</th></tr>
+<tr><td>F1</td><td>No RLS on <code>invoices</code></td><td>Critical</td><td>No login needed. Exposes amounts and customer emails for every organisation.</td></tr>
+<tr><td>F2</td><td>Service role key in the front-end bundle</td><td>Critical</td><td>Full read and write on every table for anyone who looks.</td></tr>
+<tr><td>F9</td><td><code>send-invoice</code> trusts the request body</td><td>Critical</td><td>No login needed (JWT check off). Sends customer data to any inbox.</td></tr>
+<tr><td>F3</td><td>Users can make themselves platform staff</td><td>High</td><td>Needs an account, but sign-up is open. What "staff" unlocks depends on the admin screens, which I didn't review.</td></tr>
+<tr><td>F4</td><td>Projects policy trusts <code>user_metadata</code></td><td>High</td><td>Needs an account. Reads another organisation's records.</td></tr>
+<tr><td>F5</td><td>Any user can add tasks to any organisation</td><td>High</td><td>Needs an account. Writes into another organisation, and the insert goes through silently.</td></tr>
+<tr><td>F6</td><td><code>get_org_revenue()</code> open to anyone</td><td>High</td><td>No login needed, but it leaks one figure per organisation, not records.</td></tr>
+<tr><td>F7</td><td>Contracts bucket is public</td><td>High</td><td>Files need the URL, but URLs follow <code>org_id/filename</code> and get forwarded in email.</td></tr>
+<tr><td>F8</td><td><code>team_directory</code> view skips RLS</td><td>Medium</td><td>Leaks other organisations' member names and emails, not business data.</td></tr>
+<tr><td>F10</td><td>Slow RLS checks on <code>tasks</code></td><td>Medium</td><td>Not a security hole. It gets worse as data grows: 1.5 s at 302k rows.</td></tr>
+</table>
+
+<h2>4. Details</h2>
+
+<div class="f">
+<h3>F1. The invoices table has no Row Level Security (Critical)</h3>
+<p>RLS is enabled on every table except <code>invoices</code>. Supabase grants the <code>anon</code> role access to new tables by default, so without RLS the table is open to the internet. As an anonymous visitor:</p>
+<pre>select org_id, customer_email, amount_usd from invoices;
+
+                org_id                |    customer_email     | amount_usd
+--------------------------------------+-----------------------+------------
+ aaaaaaaa-0000-0000-0000-000000000001 | client1@customer.test |    4200.00
+ bbbbbbbb-0000-0000-0000-000000000002 | cfo@bigshipper.test   |   48500.00
+ bbbbbbbb-0000-0000-0000-000000000002 | ops@bigshipper.test   |   12750.00</pre>
+<p><b>Fix:</b> enable RLS, let members read their own organisation's invoices, let only owners and admins write, and revoke anon:</p>
+<pre>alter table public.invoices enable row level security;
+create policy "members read org invoices" on public.invoices
+  for select to authenticated using (org_id in (select public.user_org_ids()));
+create policy "admins write org invoices" on public.invoices
+  for all to authenticated using (public.is_org_admin(org_id)) with check (public.is_org_admin(org_id));
+revoke all on public.invoices from anon;</pre>
+</div>
+
+<div class="f">
+<h3>F2. The service role key is in the front-end bundle (Critical)</h3>
+<pre>client/.env.production:5:  VITE_SUPABASE_SERVICE_ROLE_KEY=...
+client/src/supabaseAdmin.ts:8:  import.meta.env.VITE_SUPABASE_SERVICE_ROLE_KEY,</pre>
+<p>Vite puts every <code>VITE_</code> variable into the JavaScript it serves, so this key is public. It bypasses RLS, which means none of the policies in this report protect anything while it's exposed. I removed the variable and the browser admin client. The key itself still has to be <b>rotated in the Supabase dashboard</b>: old builds, CDN caches and anyone who already copied it can still use it.</p>
+</div>
+
+<div class="f">
+<h3>F9. send-invoice will email any invoice anywhere (Critical)</h3>
+<pre>supabase/config.toml:5:                         verify_jwt = false
+supabase/functions/send-invoice/index.ts:8:   const { org_id, invoice_id, send_to } = await req.json();
+supabase/functions/send-invoice/index.ts:11:  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,</pre>
+<p>The function doesn't require a login, uses the service role (so RLS doesn't apply), and takes the organisation, the invoice and the destination address from the request. Anyone can call it in a loop and collect invoices.</p>
+<p><b>Fix (in the repo):</b> turn <code>verify_jwt</code> back on; read the invoice with the caller's own token so RLS decides; check the caller is an owner or admin of that organisation; and send only to the invoice's own <code>customer_email</code>. I assumed invoices should only ever go to the customer on file; see question 3 in section 7.</p>
+</div>
+
+<div class="f">
+<h3>F4. The projects policy trusts user_metadata (High)</h3>
+<p>The policy reads <code>org_id</code> from <code>user_metadata</code> in the JWT. Users can write their own <code>user_metadata</code>, so this isn't a tenant boundary. I signed in as Amir (Alpha), changed <code>org_id</code> to Beta's ID and listed projects:</p>
+<pre>select name, budget_usd from projects;
+
+               name                | budget_usd
+-----------------------------------+------------
+ Beta fleet tracker (confidential) |   85000.00</pre>
+<p><b>Fix:</b> check membership in <code>org_members</code> instead. If you want the organisation in the token for speed, put it in <code>app_metadata</code>, which only your server can set.</p>
+</div>
+
+<div class="f">
+<h3>F5. Any logged-in user can add tasks to any organisation (High)</h3>
+<p>The insert policy only checks <code>auth.role() = 'authenticated'</code>. As Amir, inserting into Beta:</p>
+<pre>insert into tasks (org_id, title, created_by) values ('bbbbbbbb-...', 'injected by Alpha member', 'a0000000-...a2');
+INSERT 0 1</pre>
+<p>One detail that makes this easy to miss: if you test with <code>.insert().select()</code>, the read-back fails on the select policy and it looks blocked. The default <code>.insert()</code> doesn't read back, so the write goes through. <b>Fix:</b> <code>with check (org_id in (select public.user_org_ids()) and created_by = (select auth.uid()))</code>.</p>
+</div>
+
+<div class="f">
+<h3>F3. Users can make themselves platform staff (High)</h3>
+<p>The update policy on <code>profiles</code> covers the whole row, including <code>platform_role</code>. As Amir:</p>
+<pre>update profiles set platform_role = 'staff' where id = auth.uid() returning email, platform_role;
+      email      | platform_role
+-----------------+---------------
+ amir@alpha.test | staff</pre>
+<p><b>Fix:</b> a column-level grant, so users can only change their name: <code>revoke update on profiles from authenticated; grant update (full_name, updated_at) on profiles to authenticated;</code></p>
+</div>
+
+<div class="f">
+<h3>F6. get_org_revenue() is open to anonymous callers (High)</h3>
+<p>It's <code>SECURITY DEFINER</code> (runs as its owner, so RLS doesn't apply), doesn't check membership, and keeps Supabase's default execute grant to <code>anon</code>, which exposes it at <code>/rpc/get_org_revenue</code>. As an anonymous visitor, asking for Beta: <code>61250.00</code>. It also had no fixed <code>search_path</code>.
+<b>Fix:</b> <code>security invoker</code> so RLS applies, <code>set search_path = ''</code>, and revoke execute from anon.</p>
+</div>
+
+<div class="f">
+<h3>F7, F8 and F10</h3>
+<p><b>F7 (High).</b> The <code>attachments</code> bucket holds signed contracts and is public, so anyone with a file's URL can download it, no login needed. I made it private, added a policy so members can read only their own organisation's folder, and the app should hand out short-lived signed URLs.</p>
+<p><b>F8 (Medium).</b> <code>team_directory</code> is a plain view, so it runs with its owner's rights and ignores RLS on the tables underneath. Amir saw 3 people, one of them from Beta. <code>alter view team_directory set (security_invoker = true)</code> fixes it. I also added a policy so teammates can still see each other, otherwise the directory would show only yourself.</p>
+<p><b>F10 (Medium).</b> The tasks policy calls a membership function for every row, and neither <code>tasks.org_id</code> nor <code>org_members.user_id</code> is indexed. A member's dashboard count of open tasks took a median of 1,505 ms over 7 runs. I rewrote the policy so Postgres builds the user's list of organisations once per query, and added the two indexes. The same query took 30 ms with the same result. Most of the gain came from the policy change; the plan still scans <code>tasks</code>, so at ten times the data the next step is an index on <code>(org_id, status)</code>.</p>
+</div>
+
+<h2>5. Retest after the fixes</h2>
+<p>All database changes are in one migration (<code>fixes/002_security_fixes.sql</code>). The front-end and Edge Function changes are in <code>fixes/</code>. I reran every probe:</p>
+<table>
+<tr><th>#</th><th>Before</th><th>After</th></tr>
+<tr><td>F1</td><td>anon read 3 invoices, 2 organisations</td><td>permission denied for table invoices</td></tr>
+<tr><td>F2</td><td>service role key in <code>VITE_</code> env (code check)</td><td>no service role key in front-end env or code</td></tr>
+<tr><td>F9</td><td>no JWT check, body trusted (code and config check)</td><td>JWT required, caller's token + RLS, admin check, sends only to the customer on file</td></tr>
+<tr><td>F3</td><td>Amir became staff</td><td>permission denied for table profiles</td></tr>
+<tr><td>F4</td><td>Amir read Beta's project</td><td>only Alpha's project returned</td></tr>
+<tr><td>F5</td><td>insert into Beta accepted</td><td>new row violates row-level security policy</td></tr>
+<tr><td>F6</td><td>anon got 61250.00</td><td>permission denied for function; search_path pinned</td></tr>
+<tr><td>F7</td><td>bucket public (config check)</td><td>bucket private, members-only read policy</td></tr>
+<tr><td>F8</td><td>3 people, 1 from Beta</td><td>2 people, both Alpha</td></tr>
+<tr><td>F10</td><td>1,505 ms</td><td>30 ms</td></tr>
+</table>
+<p>I also checked that 8 normal actions still work after the fixes: reading your own organisation's invoices, projects and tasks, creating a task, renaming yourself, the team directory, and your own revenue. All 8 return the right answer. Before the fixes, 3 of them were already wrong, because users could see other organisations' invoices and members.</p>
+
+<h2>6. Not covered in this review</h2>
+<ul>
+<li>Front-end code beyond the Supabase client set-up and env file.</li>
+<li>Admin screens, so I can't say exactly what <code>platform_role = 'staff'</code> unlocks (F3).</li>
+<li>Auth settings in the dashboard: email confirmation, password rules, rate limits, redirect URLs.</li>
+<li>Realtime, webhooks and scheduled jobs.</li>
+<li>Testing against the live API (rate limiting, abuse, load), and backup or point-in-time recovery settings.</li>
+</ul>
+
+<h2>7. Questions for you</h2>
+<ol>
+<li>Has the app had real users yet? If so, the service role key (F2) and the public bucket (F7) may already have been used. Check the API and storage logs before you rotate the key, so you know what to look for.</li>
+<li>Who should be staff, and what can staff do? I limited profile updates to the name. If staff need to be assigned, that should be a server-side action.</li>
+<li>Should invoice emails only ever go to the customer on file? I assumed so in the F9 fix.</li>
+<li>Is open sign-up intended? F3, F4 and F5 matter much more if anyone can create an account.</li>
+</ol>
+
+<h2>8. What I'd do next</h2>
+<ul>
+<li><b>Today:</b> rotate the service role key, apply <code>002_security_fixes.sql</code>, deploy the fixed <code>send-invoice</code>.</li>
+<li><b>This week:</b> run <code>tests/audit.py</code> in CI so a future migration can't quietly undo these fixes, and go through the auth settings in section 6.</li>
+<li><b>Before the next growth push:</b> review the admin screens and what staff can see.</li>
+</ul>
+<p class="small">Timings are medians of 7 runs. To reproduce every result, run <code>bash scripts/run_audit.sh</code> in the repo.</p>
+</body></html>
