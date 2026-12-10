@@ -1,0 +1,133 @@
+{
+  "phase": "before",
+  "run_at": "2026-12-10 06:50:29 UTC",
+  "findings": [
+    {
+      "id": "F1",
+      "probe": "Visitor with only the public anon key reads all invoices",
+      "leak": true,
+      "evidence": "3 invoices returned across 2 orgs, incl. cfo@bigshipper.test, client1@customer.test, ops@bigshipper.test"
+    },
+    {
+      "id": "F3",
+      "probe": "Ordinary member sets platform_role = 'staff' on own profile",
+      "leak": true,
+      "evidence": "update succeeded; profile now platform_role = staff"
+    },
+    {
+      "id": "F4",
+      "probe": "Member of Alpha sets user_metadata.org_id to Beta, reads Beta projects",
+      "leak": true,
+      "evidence": "returned 'Beta fleet tracker (confidential)' (budget $85,000)"
+    },
+    {
+      "id": "F5",
+      "probe": "Member of Alpha inserts a task into Beta's workspace",
+      "leak": true,
+      "evidence": "insert accepted into Beta"
+    },
+    {
+      "id": "F6",
+      "probe": "Visitor calls get_org_revenue() for Beta via the API",
+      "leak": true,
+      "evidence": "returned $61,250.00"
+    },
+    {
+      "id": "F6b",
+      "probe": "get_org_revenue() pins its search_path",
+      "leak": true,
+      "evidence": "proconfig = 'none'"
+    },
+    {
+      "id": "F8",
+      "probe": "Member of Alpha lists the team directory",
+      "leak": true,
+      "evidence": "3 people returned, 1 from other orgs (e.g. bea@beta.test)"
+    },
+    {
+      "id": "F7",
+      "probe": "'attachments' bucket (holds signed contracts) is public",
+      "leak": true,
+      "evidence": "public = true; files served to anyone with the URL, paths are <org_id>/<file>"
+    },
+    {
+      "id": "F2",
+      "probe": "Service role key exposed to the browser bundle",
+      "leak": true,
+      "evidence": "VITE_SUPABASE_SERVICE_ROLE_KEY in .env.production; admin client in client/src/supabaseAdmin.ts"
+    },
+    {
+      "id": "F9",
+      "probe": "send-invoice Edge Function checks who is calling",
+      "leak": true,
+      "evidence": "verify_jwt = false; uses service role with org_id/send_to from request body"
+    }
+  ],
+  "legit": [
+    {
+      "check": "Alice reads her org's invoices",
+      "expected": 1,
+      "got": 3,
+      "pass_": false
+    },
+    {
+      "check": "Bea reads her org's invoices",
+      "expected": 2,
+      "got": 3,
+      "pass_": false
+    },
+    {
+      "check": "Alice reads her org's projects",
+      "expected": 1,
+      "got": 1,
+      "pass_": true
+    },
+    {
+      "check": "Alice reads her org's tasks",
+      "expected": 2001,
+      "got": 2001,
+      "pass_": true
+    },
+    {
+      "check": "Amir creates a task in his own org",
+      "expected": 1,
+      "got": 1,
+      "pass_": true
+    },
+    {
+      "check": "Amir renames himself",
+      "expected": 1,
+      "got": 1,
+      "pass_": true
+    },
+    {
+      "check": "Alice sees both Alpha teammates in the directory",
+      "expected": 2,
+      "got": 3,
+      "pass_": false
+    },
+    {
+      "check": "Alice gets her org's revenue",
+      "expected": 4200,
+      "got": 4200,
+      "pass_": true
+    }
+  ],
+  "perf": {
+    "query": "member's dashboard counts open tasks (302k rows in table, RLS applied)",
+    "median_ms": 1505.2,
+    "runs_ms": [
+      1410.3,
+      1447.1,
+      1461.7,
+      1505.2,
+      1557.2,
+      1608.7,
+      1892.1
+    ],
+    "plan_nodes": [
+      "Aggregate",
+      "Seq Scan"
+    ]
+  }
+}
