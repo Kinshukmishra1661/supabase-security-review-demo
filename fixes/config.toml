@@ -1,0 +1,4 @@
+project_id = "demodesk"
+
+[functions.send-invoice]
+verify_jwt = true
